@@ -61,11 +61,7 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import {
-  storageCleanupActivityAt,
-  storageCleanupPullRequestMerged,
-  storageCleanupThreadIdle,
-} from "./storageCleanup.ts";
+import { storageCleanupActivityAt, storageCleanupThreadIdle } from "./storageCleanup.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -273,52 +269,6 @@ describe("V2 storage cleanup eligibility", () => {
   function candidateWithStatus(status: OrchestrationV2ThreadShell["status"]) {
     return { ...candidate(), status };
   }
-});
-
-describe("merged pull request cleanup", () => {
-  const HEAD_SHA = "a".repeat(40);
-  const integrated = {
-    branch: "feature",
-    defaultBranch: "main",
-    headSha: HEAD_SHA,
-    integrated: true,
-  };
-  const squashed = { ...integrated, integrated: false };
-  const pullRequest = (
-    overrides: Partial<NonNullable<Parameters<typeof storageCleanupPullRequestMerged>[0]>> = {},
-  ) => ({
-    state: "merged" as const,
-    headRef: "feature",
-    baseRef: "main",
-    headSha: HEAD_SHA,
-    ...overrides,
-  });
-
-  it("removes a worktree whose head reached the default branch through a merged pull request", () => {
-    expect(storageCleanupPullRequestMerged(pullRequest({ headSha: null }), integrated)).toBe(true);
-  });
-
-  it("removes a squash-merged worktree when the pull request names its exact head", () => {
-    expect(storageCleanupPullRequestMerged(pullRequest(), squashed)).toBe(true);
-  });
-
-  it.each([
-    ["has a later commit than the merged head", { headSha: "c".repeat(40) }],
-    ["was merged into a release branch", { baseRef: "release" }],
-    ["was merged into its stack parent", { baseRef: "stack-parent" }],
-    ["was merged without a reported head commit", { headSha: null }],
-    ["belongs to a different branch", { headRef: "other" }],
-    ["is still open", { state: "open" }],
-    ["was closed without merging", { state: "closed" }],
-  ] as const)("keeps a squash worktree whose pull request %s", (_name, overrides) => {
-    expect(storageCleanupPullRequestMerged(pullRequest(overrides), squashed)).toBe(false);
-  });
-
-  it("keeps a worktree with no pull request, or one that is not merged", () => {
-    expect(storageCleanupPullRequestMerged(null, squashed)).toBe(false);
-    expect(storageCleanupPullRequestMerged(null, integrated)).toBe(false);
-    expect(storageCleanupPullRequestMerged(pullRequest({ state: "open" }), integrated)).toBe(false);
-  });
 });
 
 const allocatedBytes = (fs: FileSystem.FileSystem, file: string) =>
@@ -711,6 +661,247 @@ const runCleanupTest = <A, E>(
     | Scope.Scope
   >,
 ) => effect.pipe(Effect.provide(cleanupTestLayer));
+
+const mergedCleanupSettings = {
+  ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+  worktreeOnMerge: true,
+};
+
+const mergeFeaturePullRequest = Effect.fnUntraced(function* (
+  fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+  strategy: "merge" | "squash" | "squash-updated" = "squash-updated",
+) {
+  const { fs, repo, worktree, command } = fixture;
+  const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+  yield* command(remote, ["init", "--bare", "-b", "main"]);
+  yield* command(repo, ["remote", "add", "origin", remote]);
+  yield* command(repo, ["push", "origin", "main"]);
+  yield* fs.writeFileString(`${worktree}/tracked.txt`, "feature work\n");
+  yield* command(worktree, ["commit", "-am", "feature work"]);
+  yield* command(worktree, ["push", "-u", "origin", "feature"]);
+  const localHead = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+
+  yield* command(repo, ["commit", "--allow-empty", "-m", "advance main"]);
+  let prHead = localHead;
+  if (strategy === "squash-updated") {
+    yield* command(repo, ["checkout", "-b", "pr-head", "feature"]);
+    yield* command(repo, ["merge", "--no-ff", "-m", "update pull request branch", "main"]);
+    prHead = (yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim();
+    yield* command(repo, ["push", "origin", "pr-head:feature"]);
+    yield* command(repo, ["checkout", "main"]);
+    expect(prHead).not.toBe(localHead);
+    expect((yield* command(repo, ["rev-parse", "pr-head^1"])).stdout.trim()).toBe(localHead);
+  }
+  if (strategy === "merge") {
+    yield* command(repo, ["merge", "--no-ff", "-m", "merge pull request", prHead]);
+  } else {
+    yield* command(repo, ["merge", "--squash", prHead]);
+    yield* command(repo, ["commit", "-m", "squash pull request"]);
+  }
+  yield* command(repo, ["push", "origin", "main"]);
+
+  expect(
+    (yield* command(repo, ["merge-base", "feature", "main"])).stdout.trim() === localHead,
+  ).toBe(strategy === "merge");
+  const pullRequest = {
+    number: 7,
+    title: "Feature work",
+    url: "https://github.com/example/repo/pull/7",
+    baseRef: "main",
+    headRef: "feature",
+    headSha: prHead,
+    state: "merged",
+    repositoryKey: null,
+    updatedAt: "2026-06-08T12:00:00.000Z",
+  } satisfies GitManager.GitBranchPullRequest;
+  fixture.setBranchPullRequests({ feature: pullRequest });
+  return pullRequest;
+});
+
+describe("merged pull request cleanup", () => {
+  it.live.each([
+    { relation: "exact", commits: [0, 0], outcome: "removed" },
+    { relation: "behind", commits: [0, 2], outcome: "removed" },
+    { relation: "ahead", commits: [1, 0], outcome: "kept" },
+    { relation: "diverged", commits: [1, 2], outcome: "kept" },
+  ] as const)(
+    "checks a squash-merged worktree ($relation relative to its final PR head)",
+    ({ relation, commits, outcome }) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture(mergedCleanupSettings);
+          const { service, fs, repo, worktree, command } = fixture;
+          const pr = yield* mergeFeaturePullRequest(
+            fixture,
+            relation === "behind" || relation === "diverged" ? "squash-updated" : "squash",
+          );
+          if (relation === "ahead" || relation === "diverged") {
+            yield* fs.writeFileString(`${worktree}/tracked.txt`, "later local work\n");
+            yield* command(worktree, ["commit", "-am", "later local work"]);
+          }
+          const head = (yield* command(worktree, ["rev-parse", "HEAD"])).stdout.trim();
+          expect(
+            (yield* command(repo, [
+              "rev-list",
+              "--left-right",
+              "--count",
+              `${head}...${pr.headSha}`,
+            ])).stdout
+              .trim()
+              .split(/\s+/)
+              .map(Number),
+          ).toEqual(commits);
+
+          const report = yield* service.runNow;
+          expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+            outcome,
+            reason: outcome === "removed" ? "Pull request was merged" : "Not merged",
+          });
+          expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
+          expect((yield* command(repo, ["rev-parse", "refs/heads/feature"])).stdout.trim()).toBe(
+            head,
+          );
+          expect(fixture.threadBranches()).toEqual(["feature"]);
+        }),
+      ),
+  );
+
+  it.live.each([
+    "no-pr",
+    "open",
+    "closed",
+    "other-branch",
+    "release-base",
+    "stack-base",
+    "missing-head",
+    "invalid-head",
+    "abbreviated-head",
+    "missing-object",
+  ] as const)("keeps a squash worktree without matching merged PR evidence (%s)", (scenario) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture(mergedCleanupSettings);
+        const { service, fs, repo, worktree, command } = fixture;
+        const pr = yield* mergeFeaturePullRequest(fixture);
+        const invalidHead = "g".repeat(pr.headSha.length);
+        if (scenario === "invalid-head") yield* command(repo, ["branch", invalidHead, pr.headSha]);
+        const overrides = {
+          open: { state: "open" },
+          closed: { state: "closed" },
+          "other-branch": { headRef: "other" },
+          "release-base": { baseRef: "release" },
+          "stack-base": { baseRef: "stack-parent" },
+          "missing-head": { headSha: null },
+          "invalid-head": { headSha: invalidHead },
+          "abbreviated-head": { headSha: pr.headSha.slice(0, -1) },
+          "missing-object": { headSha: "f".repeat(pr.headSha.length) },
+        } as const;
+        fixture.setBranchPullRequests(
+          scenario === "no-pr" ? {} : { feature: { ...pr, ...overrides[scenario] } },
+        );
+
+        expect(
+          (yield* service.runNow).entries.find((entry) => entry.path === worktree),
+        ).toMatchObject({
+          outcome: "kept",
+          reason: "Not merged",
+        });
+        expect(yield* fs.exists(worktree)).toBe(true);
+      }),
+    ),
+  );
+
+  it.live.each(["merged", "open", "no-pr"] as const)(
+    "checks integrated worktrees even without PR head evidence (%s)",
+    (state) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture(mergedCleanupSettings);
+          const { service, fs, worktree } = fixture;
+          const pr = yield* mergeFeaturePullRequest(fixture, "merge");
+          fixture.setBranchPullRequests(
+            state === "no-pr" ? {} : { feature: { ...pr, state, headSha: null } },
+          );
+          expect(
+            (yield* service.runNow).entries.find((entry) => entry.path === worktree),
+          ).toMatchObject({
+            outcome: state === "merged" ? "removed" : "kept",
+            reason: state === "merged" ? "Pull request was merged" : "Not merged",
+          });
+          expect(yield* fs.exists(worktree)).toBe(state !== "merged");
+        }),
+      ),
+  );
+
+  it.live("does not apply squash merge evidence to unchanged-only cleanup", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeUnchanged: true,
+        });
+        const { service, fs, worktree } = fixture;
+        fixture.setThreads([
+          shell({ branch: "feature", worktreePath: worktree, archivedAt: at(-DAY_MS) }),
+        ]);
+        yield* mergeFeaturePullRequest(fixture);
+        expect(
+          (yield* service.runNow).entries.find((entry) => entry.path === worktree),
+        ).toMatchObject({
+          outcome: "kept",
+          reason: "Has commits beyond the default branch",
+        });
+        expect(yield* fs.exists(worktree)).toBe(true);
+      }),
+    ),
+  );
+
+  it.live.each([
+    {
+      file: "tracked.txt",
+      policy: "uncommitted-changes",
+      reason: "Has uncommitted changes (1 file)",
+    },
+    { file: ".env", policy: "any-local-files", reason: "Has ignored files (.env)" },
+  ] as const)(
+    "keeps protected $file even if the final PR head contains the local head",
+    ({ file, policy, reason }) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture(mergedCleanupSettings);
+          const { service, fs, worktree, setPolicy } = fixture;
+          yield* mergeFeaturePullRequest(fixture);
+          setPolicy(policy);
+          yield* fs.writeFileString(`${worktree}/${file}`, "local data\n");
+          expect(
+            (yield* service.runNow).entries.find((entry) => entry.path === worktree),
+          ).toMatchObject({ outcome: "kept", reason });
+          expect(yield* fs.readFileString(`${worktree}/${file}`)).toBe("local data\n");
+        }),
+      ),
+  );
+
+  it.live("keeps a squash-merged worktree whose head changes after the ancestry check", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* pausedMeasurementFixture(mergedCleanupSettings);
+        const { service, fs, worktree, command } = fixture;
+        yield* mergeFeaturePullRequest(fixture);
+        const cleanup = yield* service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.await(fixture.measuring);
+        yield* command(worktree, ["commit", "--allow-empty", "-m", "later local commit"]);
+        yield* Deferred.succeed(fixture.resume, undefined);
+        expect(
+          (yield* Fiber.join(cleanup)).entries.find((entry) => entry.path === worktree),
+        ).toMatchObject({
+          outcome: "kept",
+          reason: "Commit changed since check",
+        });
+        expect(yield* fs.exists(worktree)).toBe(true);
+      }),
+    ),
+  );
+});
 
 const legacyCheckpointRef = (threadId: string, turn: number) =>
   `refs/t3/checkpoints/${Base64Url.encode(threadId)}/turn/${turn}`;

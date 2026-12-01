@@ -295,28 +295,6 @@ function worktreeSettlementChain(
   return chain;
 }
 
-/** Squash/rebase merges require the merged PR to name this exact head commit. */
-export function storageCleanupPullRequestMerged(
-  pullRequest: Pick<
-    GitManager.GitBranchPullRequest,
-    "state" | "headRef" | "baseRef" | "headSha"
-  > | null,
-  worktree: {
-    readonly branch: string;
-    readonly defaultBranch: string;
-    readonly headSha: string;
-    readonly integrated: boolean;
-  },
-): boolean {
-  return (
-    pullRequest?.state === "merged" &&
-    (worktree.integrated ||
-      (pullRequest.headRef === worktree.branch &&
-        pullRequest.baseRef === worktree.defaultBranch &&
-        pullRequest.headSha === worktree.headSha))
-  );
-}
-
 export class StorageCleanup extends Context.Service<
   StorageCleanup,
   {
@@ -1230,6 +1208,39 @@ const make = Effect.gen(function* () {
       );
   });
 
+  const pullRequestMerged = Effect.fn("StorageCleanup.pullRequestMerged")(function* (
+    pullRequest: GitManager.GitBranchPullRequest | null,
+    worktree: {
+      readonly cwd: string;
+      readonly branch: string;
+      readonly defaultBranch: string;
+      readonly headSha: string;
+      readonly integrated: boolean;
+    },
+  ) {
+    if (pullRequest?.state !== "merged") return false;
+    if (worktree.integrated) return true;
+    if (pullRequest.headRef !== worktree.branch || pullRequest.baseRef !== worktree.defaultBranch)
+      return false;
+    const headSha = pullRequest.headSha;
+    if (headSha === worktree.headSha) return true;
+    if (
+      typeof headSha !== "string" ||
+      headSha.length !== worktree.headSha.length ||
+      !/^[0-9a-f]+$/i.test(headSha)
+    )
+      return false;
+    // A PR can be updated remotely before a squash merge. Only locally available ancestry is proof.
+    const shipped = yield* git.execute({
+      operation: "StorageCleanup.shippedThroughPullRequest",
+      cwd: worktree.cwd,
+      args: ["merge-base", "--is-ancestor", worktree.headSha, headSha],
+      allowNonZeroExit: true,
+      env: { GIT_NO_LAZY_FETCH: "1" },
+    });
+    return shipped.exitCode === 0;
+  });
+
   const cleanWorktrees = Effect.fn("StorageCleanup.cleanWorktrees")(function* (
     serverSettings: ServerSettings,
     now: number,
@@ -1871,7 +1882,8 @@ const make = Effect.gen(function* () {
               { cwd: worktreePath, branch: thread.branch },
               { refresh: true, includeHeadRepository: true },
             );
-            eligible = storageCleanupPullRequestMerged(pullRequest, {
+            eligible = yield* pullRequestMerged(pullRequest, {
+              cwd: worktreePath,
               branch: thread.branch,
               defaultBranch: branch,
               headSha: head.commitSha,
